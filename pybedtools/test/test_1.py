@@ -630,6 +630,11 @@ def test_subset():
     print(len(s2))
     assert len(s2) == len(a)
 
+    indices = list(range(len(a)))
+    random.Random(1).shuffle(indices)
+    subset = a.random_subset(n=2, seed=1)
+    assert str(subset) == "".join(str(a[i]) for i in sorted(indices[:2]))
+
 
 def test_eq():
     a = pybedtools.example_bedtool("a.bed")
