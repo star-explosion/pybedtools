@@ -8,6 +8,7 @@ import os
 import sys
 import random
 import string
+from array import array
 import pprint
 from itertools import islice
 from multiprocessing import Pool
@@ -3497,12 +3498,16 @@ class BedTool(object):
             random.seed(seed)
 
         if n:
-            idxs = list(range(len(self)))
+            # Keep the seeded shuffle, without retaining a Python int per row.
+            idxs = array("Q", range(len(self)))
             random.shuffle(idxs)
-            idxs = idxs[:n]
+            selected = bytearray(len(idxs))
+            for i in memoryview(idxs)[:n]:
+                selected[i] = 1
+            del idxs
             with open(tmpfn, "w") as tmp:
                 for i, feature in enumerate(self):
-                    if i in idxs:
+                    if selected[i]:
                         tmp.write(str(feature))
 
         elif f:
