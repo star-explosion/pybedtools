@@ -3499,10 +3499,13 @@ class BedTool(object):
         if n:
             idxs = list(range(len(self)))
             random.shuffle(idxs)
-            idxs = idxs[:n]
+            selected = bytearray(len(idxs))
+            for i in idxs[:n]:
+                selected[i] = 1
+            del idxs
             with open(tmpfn, "w") as tmp:
                 for i, feature in enumerate(self):
-                    if i in idxs:
+                    if selected[i]:
                         tmp.write(str(feature))
 
         elif f:
