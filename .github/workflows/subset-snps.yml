@@ -1,0 +1,142 @@
+name: Compare fixed-size subsets on snps.bed.gz in fresh processes
+on:
+  push:
+    branches: ['verify/subset-snps-b3a8dfe']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+        case: [single, medium, quarter]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b3a8dfee2d7a8e9e482467bb77791ad3ff52f112
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = b3a8dfee2d7a8e9e482467bb77791ad3ff52f112
+          test "$(git rev-parse HEAD^)" = efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- pybedtools/test/data
+          git diff --stat HEAD^ HEAD
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: subset
+          create-args: >-
+            -c conda-forge -c bioconda
+            python=${{ matrix.python }} pip bedtools ucsc-bigwigtobedgraph ucsc-bedgraphtobigwig ucsc-wigtobigwig
+      - name: Build extensions
+        run: |
+          set -eu
+          python -m pip install 'cython>3.0' wheel setuptools -r test-requirements.txt genomepy matplotlib
+          python setup.py clean cythonize
+          python -m pip install --no-build-isolation -e .
+          bedtools --version
+      - name: Test seeded selection and order
+        run: python -m pytest -q pybedtools/test/test_1.py::test_subset
+      - name: Measure whole calls in fresh interpreters and compare seeded output
+        env:
+          CASE: ${{ matrix.case }}
+          OPENBLAS_NUM_THREADS: '1'
+          PYTHONHASHSEED: '0'
+        run: |
+          cat > benchmark_snps.py <<'PY'
+          import ast, gc, os, platform, random, resource, statistics, subprocess, sys, time
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import pickle
+          import pybedtools as pb, pybedtools.bedtool as bt
+          from pybedtools import BedTool
+          assert Path(bt.__file__).resolve() == Path('pybedtools/bedtool.py').resolve()
+          src = Path(bt.__file__).read_text()
+          prev = subprocess.check_output(['git','show','HEAD^:pybedtools/bedtool.py'],text=True)
+          assert prev.count('idxs = idxs[:n]')==1
+          as_set = prev.replace('idxs = idxs[:n]', 'idxs = set(idxs[:n])')
+          packed_set = as_set.replace('list(range(len(self)))', 'array("Q", range(len(self)))').replace('set(idxs[:n])','set(memoryview(idxs)[:n])')
+          assert 'idxs = array("Q"' in packed_set
+          def original_fn(source):
+              fn=next(n for n in ast.walk(ast.parse(source)) if isinstance(n,ast.FunctionDef) and n.name=='random_subset')
+              ns=vars(bt).copy()
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),bt.__file__,'exec',flags=__import__('__future__').annotations.compiler_flag),ns)
+              return ns['random_subset']
+          funcs=[original_fn(prev),original_fn(as_set),original_fn(packed_set),BedTool.random_subset]
+          obj=pb.example_bedtool("snps.bed.gz")
+          assert pb.helpers.isGZIP(obj.fn)
+          def rss():
+              return {s.split(':')[0]:round(int(s.split()[1])/1024,3) for s in Path('/proc/self/status').read_text().splitlines() if s.startswith(('VmRSS:', 'VmHWM:'))}
+          if len(sys.argv)>1:
+              i, n = map(int,sys.argv[1:3])
+              root=Path(sys.argv[3])
+              random.seed(99)
+              gc.collect()
+              orig=rss()
+              t=time.perf_counter()
+              result=funcs[i](obj,n=n,seed=17)
+              dt=time.perf_counter()-t
+              peak=rss()['VmHWM']
+              state=random.getstate()
+              data=Path(result.fn).read_bytes()
+              assert data.count(b'\n')==n
+              assert data==(root/'expected.bed').read_bytes()
+              state_path=root/'state'
+              if state_path.exists():
+                  assert pickle.dumps(state)==state_path.read_bytes()
+              else:
+                  state_path.write_bytes(pickle.dumps(state))
+              print('SAMPLE',i,n,round(dt,6),orig['VmRSS'],orig['VmHWM'],peak,len(data),flush=True)
+              sys.exit(0)
+          print('ENV',platform.python_version(),pb.__version__,bt.__file__,Path(obj.fn).name)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          total=len(obj)
+          case=os.environ['CASE']
+          n={'single':1,'medium':1000,'quarter':total//4}[case]
+          assert total>5000
+          print('INPUT',total,'n',n,'case',case)
+          print('METHODS 0 upstream, 1 list+set, 2 array+set, 3 candidate array+bytearray')
+          with TemporaryDirectory() as temp:
+              root=Path(temp)
+              # Build the reference outside timed interpreters, independent of their selection loops.
+              refcode="""
+          import random,sys
+          from pathlib import Path
+          import pybedtools as pb
+          from itertools import zip_longest
+          total,n=map(int,sys.argv[1:3])
+          idx=list(range(total))
+          random.Random(17).shuffle(idx)
+          want=iter(sorted(idx[:n]))
+          next_row=next(want,None)
+          with Path(sys.argv[3]).open('wb') as out:
+              for i,f in enumerate(pb.example_bedtool('snps.bed.gz')):
+                  if i==next_row:
+                      out.write(str(f).encode())
+                      next_row=next(want,None)
+          assert next_row is None
+          """
+              subprocess.run([sys.executable,'-c',refcode,str(total),str(n),str(root/'expected.bed')],check=True)
+              ids=[0,1,2,3] if case!='quarter' else [1,2,3]
+              orders=[[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1]] if 0 in ids else [[1,2,3],[2,3,1],[3,1,2],[3,2,1],[1,3,2],[2,1,3]]
+              results={i:[]for i in ids}
+              for trial,order in enumerate([ids]+orders):
+                  for i in order:
+                      data=subprocess.check_output([sys.executable,sys.argv[0],str(i),str(n),temp],text=True)
+                      line=next(l for l in data.splitlines()if l.startswith('SAMPLE '))
+                      print('RUN',trial,line)
+                      if trial:
+                          results[i].append(tuple(map(float,line.split()[3:7])))
+              for i, rows in results.items():
+                  print('RESULT',n,i,'seconds, before RSS, before HWM, peak HWM MiB',*[round(statistics.median(col),4) for col in zip(*rows)])
+              print('CONTROL identical output bytes, number of features, and final RNG states for all',sum(map(len,orders))+len(ids),'runs')
+          PY
+          python -u benchmark_snps.py
