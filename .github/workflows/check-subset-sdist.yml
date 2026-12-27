@@ -1,0 +1,129 @@
+name: Check packaged fixed-size sampling across indexed and unindexed alignments
+on:
+  push:
+    branches: ['verify/subset-sdist-flags-2e64377']
+permissions:
+  contents: read
+jobs:
+  subset:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.12','3.13','3.14']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 2e6437793948aeb8a34ab4f52df481100c57177c
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build a source distribution and install it outside the checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 2e6437793948aeb8a34ab4f52df481100c57177c
+          test "$(git rev-parse HEAD^)" = 0970f50365ceef3dbf31ae14bb329b7ea8c57deb
+          git diff --check HEAD^ HEAD
+          mkdir checks
+          git show HEAD^:pybedtools/bedtool.py > checks/rc.py
+          git show HEAD:pybedtools/bedtool.py > checks/candidate.py
+          python -m pip install 'cython>3.0' wheel setuptools pytest
+          python setup.py clean cythonize sdist
+          python -m pip install --no-build-isolation dist/pybedtools-*.tar.gz
+          git diff --exit-code HEAD -- pybedtools/bedtool.py pybedtools/test/test_1.py
+      - name: Test the installed sample implementation and verify both source files
+        working-directory: checks
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os,pytest,pybedtools.bedtool as bt
+          p=Path(bt.__file__).resolve()
+          assert not p.is_relative_to(Path(os.environ['GITHUB_WORKSPACE']).resolve()),p
+          assert p.read_bytes()==Path('candidate.py').read_bytes()
+          t=p.parent/'test/test_1.py'
+          assert t.read_bytes()==Path('../pybedtools/test/test_1.py').read_bytes()
+          print('CHECK installed files',p,t)
+          raise SystemExit(pytest.main(['-q',str(t)+'::test_subset']))
+          PY
+      - name: Check row IDs, original order, seeded output and RNG after back-to-back calls
+        working-directory: checks
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import ast,platform,random,string,sys,__future__
+          import pysam,pybedtools as pb,pybedtools.bedtool as bt
+          from pybedtools import BedTool
+          print('ENV',platform.python_version(),pb.__version__,pysam.__version__,bt.__file__)
+          assert Path(bt.__file__).read_bytes()==Path('candidate.py').read_bytes()
+          ns=vars(bt).copy()
+          f,=[n for n in ast.walk(ast.parse(Path('rc.py').read_text())) if isinstance(n,ast.FunctionDef) and n.name=='random_subset']
+          exec(compile(ast.Module(body=[f],type_ignores=[]),'rc.py','exec',flags=__future__.annotations.compiler_flag),ns)
+          rc=ns['random_subset']
+          N=65539
+          flags=[0,16,256,512,1024,2048,256|1024,512|16]
+          h={'HD':{'VN':'1.6','SO':'coordinate'},'SQ':[{'SN':'synthetic','LN':100000}]}
+          pysam.set_verbosity(0)
+          def generate(name,mode):
+              opts={'format_options':[b'no_ref=1']} if mode=='wc' else {}
+              with pysam.AlignmentFile(name,mode,header=h,**opts) as out:
+                  for i in range(N):
+                      r=pysam.AlignedSegment(out.header)
+                      r.query_name=f'id{i}'
+                      r.query_sequence='NNNN'
+                      r.query_qualities=[12,13,14,15]
+                      if i<N-5:
+                          r.flag=flags[i%len(flags)]
+                          r.reference_id=0
+                          r.reference_start=i
+                          r.mapping_quality=60
+                          r.cigarstring='4M'
+                      else: r.flag=4
+                      out.write(r)
+          def read_sample(fn,obj,n,seed):
+              result=fn(obj,n=n,seed=seed)
+              state=random.getstate()
+              raw=Path(result.fn).read_bytes()
+              Path(result.fn).unlink()
+              return raw,state
+          def expect(rng,n):
+              idx=list(range(N))
+              rng.shuffle(idx)
+              # A BedTool constructed for the output chooses an eight-letter tag.
+              for _ in range(8): rng.choice(string.ascii_lowercase)
+              return sorted(idx[:n]),rng.getstate()
+          for name,mode in [('test.bam','wb'),('test.cram','wc')]:
+              generate(name,mode)
+              for indexed in (False,True):
+                  if indexed: pysam.index(name)
+                  with pysam.AlignmentFile(name) as a:
+                      assert a.has_index()==indexed
+                      assert a.count(until_eof=True,read_callback='nofilter')==N
+                  obj=BedTool(name)
+                  assert len(obj)==N
+                  rows=[str(r).encode() for r in iter(obj)]
+                  assert len(rows)==N
+                  assert all(row.split(b'\t',1)[0]==f'id{i}'.encode() for i,row in enumerate(rows))
+                  assert all(int(row.split(b'\t',2)[1])==(flags[i%8] if i<N-5 else 4) for i,row in enumerate(rows))
+                  for seed in (0,0.25,2**63+3):
+                      pairs=[]
+                      for fn in (rc,BedTool.random_subset):
+                          random.seed(477)
+                          pairs.append([read_sample(fn,obj,37,seed),read_sample(fn,obj,5,None)])
+                      assert pairs[0]==pairs[1]
+                      rng=random.Random(seed)
+                      for n,(data,state) in zip([37,5],pairs[1]):
+                          ids,ref=expect(rng,n)
+                          assert data==b''.join(rows[i] for i in ids)
+                          assert state==ref
+                  for n in (65535,65536,65537,N,N+1):
+                      seed=17
+                      ids,ref=expect(random.Random(seed),n)
+                      data,state=read_sample(BedTool.random_subset,obj,n,seed)
+                      assert state==ref
+                      assert data==b''.join(rows[i] for i in ids)
+                      assert ids[-1]==N-1
+                  print('MATCH',name,'indexed',indexed,N,'rows including 5 unmapped; 6 RC and 5 large independent comparisons')
+          print('RESULT 24 direct RC comparisons, 44 checks against shuffled indexes and RNG states')
+          PY
