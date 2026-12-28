@@ -1,0 +1,156 @@
+name: Check seeded sampling with pending file and DataFrame fixes
+on:
+  push:
+    branches: ['verify/subset-tag-state-2e64377']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.12'
+            revision: '0970f50365ceef3dbf31ae14bb329b7ea8c57deb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2e6437793948aeb8a34ab4f52df481100c57177c
+          fetch-depth: 100
+          persist-credentials: false
+      - run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 2e6437793948aeb8a34ab4f52df481100c57177c
+          test "$(git rev-parse HEAD^)" = 0970f50365ceef3dbf31ae14bb329b7ea8c57deb
+          git diff --check HEAD^ HEAD
+          rev='${{ matrix.revision }}'
+          test "$(git rev-parse HEAD^{tree})" = 4fbd5bd5c12f82cdba3bf0e168cd0b4707678b80
+          git diff --check "$rev"
+          git diff --stat "$rev"
+          git diff --exit-code "$rev" -- pybedtools/test/data
+      - name: Compare conflicts on the release branch and the sampling change
+        run: |
+          set -eu
+          git fetch --no-tags --depth=100 https://github.com/daler/pybedtools.git refs/pull/449/head:refs/check/449 refs/pull/450/head:refs/check/450
+          python3 -u - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import subprocess as sp
+          def git(*args):
+              return sp.check_output(['git',*args],text=True)
+          master='efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1'
+          peers=['fa9c99e22872217e95e87862157eca38516f7fbf','60f51f10f8575ab74bd94b916140f3f5a18ac271']
+          for n,peer in enumerate(peers,449):
+              assert git('rev-parse',f'refs/check/{n}').strip()==peer
+          def edits(left,right):
+              diff=git('diff','-U0',left,right,'--','pybedtools')
+              return Counter(l[0]+l[1:].strip() for l in diff.splitlines() if l.startswith(('+','-')) and not l.startswith(('+++','---')) and l[1:].strip())
+          trees=[]
+          for rev in ('HEAD^','HEAD'):
+              conflicts=[]
+              for n,peer in enumerate(peers,449):
+                  assert git('merge-base',rev,peer).strip()==master
+                  r=sp.run(['git','merge-tree','--write-tree','--name-only',rev,peer],text=True,capture_output=True)
+                  assert r.returncode in (0,1),r.stderr
+                  paths=sorted(r.stdout.split('\n\n',1)[0].splitlines()[1:])
+                  print('CONTROL',rev,n,'conflicts',paths)
+                  conflicts.append(paths)
+              if trees:
+                  assert conflicts==baseline
+              else:
+                  baseline=conflicts
+              git('restore','--source='+rev,'--staged','--worktree','--','.')
+              for peer,files in [(peers[1],['pybedtools/bedtool.py','pybedtools/test/test_1.py']),(peers[0],['pybedtools/helpers.py'])]:
+                  patch=git('diff','-U2',master,peer,'--',*files)
+                  sp.run(['git','apply','-'],text=True,input=patch,check=True)
+              # Apply the additional worker argument at the release branch's indentation.
+              f=Path('pybedtools/bedtool.py')
+              s=f.read_text()
+              marker='                            _orig_processes=processes,\n'
+              assert s.count(marker)==1
+              f.write_text(s.replace(marker,marker+'                            keep_tempfiles=settings.KEEP_TEMPFILES,\n'))
+              # Both branches appended tests after test_issue_405. Retain both additions.
+              f=Path('pybedtools/test/test_issues.py')
+              ancestor=git('show',master+':'+str(f)).rstrip()
+              other=git('show',peers[0]+':'+str(f))
+              cur=f.read_text()
+              assert cur.startswith(ancestor) and 'def test_issue_67(' in other
+              f.write_text(other.rstrip()+cur[len(ancestor):])
+              git('add','-u','--','pybedtools')
+              tree=git('write-tree').strip()
+              delta=edits(rev,tree)
+              expected=edits(master,peers[0])+edits(master,peers[1])
+              assert delta==expected,(delta-expected,expected-delta)
+              trees.append(tree)
+          assert edits(*trees)==edits('HEAD^','HEAD')
+          print('MATCH peer edits retained, same conflicts, same sampling delta',trees)
+          PY
+      - uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462
+        with:
+          environment-name: subset
+          create-args: >-
+            -c conda-forge -c bioconda
+            python=${{ matrix.python }} pip bedtools ucsc-bigwigtobedgraph ucsc-bedgraphtobigwig ucsc-wigtobigwig
+      - name: Build extensions
+        id: build
+        run: |
+          set -eu
+          python -m pip install 'cython>3.0' wheel setuptools -r test-requirements.txt genomepy matplotlib
+          python setup.py clean cythonize
+          python -m pip install --no-build-isolation -e .
+          bedtools --version
+      - name: Check nested paths, row order, duplicates and random states
+        run: |
+          set -eu
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import ast, random, string, subprocess, __future__
+          import pandas as pd, pybedtools as pb
+          import pybedtools.bedtool as bt
+          assert Path(bt.__file__).resolve()==Path('pybedtools/bedtool.py').resolve()
+          baseline=subprocess.check_output(['git','show','HEAD^:pybedtools/bedtool.py'],text=True)
+          fn,=[n for n in ast.walk(ast.parse(baseline)) if isinstance(n,ast.FunctionDef) and n.name=='random_subset']
+          ns=vars(bt).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'release_method','exec',flags=__future__.annotations.compiler_flag),ns)
+          old=ns['random_subset']
+          df=pd.DataFrame([('chr1',i%211,i%211+1,'row'+str(i%211)) for i in range(1000)])
+          with TemporaryDirectory() as folder:
+              path=Path(folder)/'nested'/'result.bed'
+              path.parent.mkdir()
+              record=pb.BedTool.from_dataframe(df,outfile=path)
+              assert Path(record.fn)==path
+              original=path.read_bytes()
+              assert original==df.to_csv(index=False,header=False,sep='\t').encode()
+              rows=original.splitlines(keepends=True)
+              checks=0
+              for seed in (0,1,17,3.25):
+                  ref=random.Random(seed)
+                  idx=list(range(len(rows)))
+                  ref.shuffle(idx)
+                  tag=''.join(ref.choice(string.ascii_lowercase) for _ in range(8))
+                  for n in (1,2,100,999,1000,1100):
+                      expected=b''.join(rows[i] for i in sorted(idx[:n]))
+                      before=old(record,n=n,seed=seed)
+                      old_state=random.getstate()
+                      sampled=record.random_subset(n=n,seed=seed)
+                      assert random.getstate()==old_state==ref.getstate(),('rng',n,seed)
+                      assert sampled._tag==before._tag==tag,('tag',n,seed)
+                      assert Path(sampled.fn).read_bytes()==Path(before.fn).read_bytes()==expected,('bytes',n,seed)
+                      checks+=1
+              pb.cleanup()
+              assert path.read_bytes()==original
+              print('MATCH',checks,'DataFrame samples vs release and reference, bytes, tags, RNG states and source file')
+          PY
+      - name: Exercise subset, output path and worker cleanup
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: python -m pytest -q --tb=short -rs pybedtools/test/test_1.py::test_subset pybedtools/test/test_1.py::test_from_dataframe_keeps_outfile_directory pybedtools/test/test_issues.py::test_issue_67
+      - name: Run the combined suite with module doctests
+        if: always() && !cancelled() && steps.build.outcome == 'success'
+        run: python -m pytest -q --doctest-modules --tb=short -rs
